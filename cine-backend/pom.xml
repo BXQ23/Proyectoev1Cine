@@ -27,6 +27,12 @@
             <artifactId>spring-boot-starter-amqp</artifactId>
         </dependency>
 
+        <!-- Kafka (EP6): productores/consumidores con @KafkaListener. Version gestionada por Spring Boot -->
+        <dependency>
+            <groupId>org.springframework.kafka</groupId>
+            <artifactId>spring-kafka</artifactId>
+        </dependency>
+
         <!-- Para exponer la API REST -->
         <dependency>
             <groupId>org.springframework.boot</groupId>

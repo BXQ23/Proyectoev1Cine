@@ -18,7 +18,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 // Pruebas basicas del microservicio de negocio: como este servicio ya no
 // valida JWT (esa parte quedo en el BFF), aca solo probamos que el CRUD
 // en si funcione bien contra la base de datos.
-@SpringBootTest(properties = {"spring.rabbitmq.listener.simple.auto-startup=false", "spring.rabbitmq.dynamic=false"})
+@SpringBootTest(properties = {"spring.rabbitmq.listener.simple.auto-startup=false", "spring.rabbitmq.dynamic=false", "spring.kafka.listener.auto-startup=false"})
 @AutoConfigureMockMvc
 class CineCoreApplicationTests {
 
@@ -30,6 +30,9 @@ class CineCoreApplicationTests {
 
     @org.springframework.boot.test.mock.mockito.MockBean
     private ReservaEventPublisher reservaEventPublisher;
+
+    @org.springframework.boot.test.mock.mockito.MockBean
+    private com.cine.benja.cine_core.messaging.kafka.ReservaKafkaProducer reservaKafkaProducer;
 
     @Test
     void contextLoads() {
@@ -67,8 +70,8 @@ class CineCoreApplicationTests {
             .andExpect(status().isCreated())
             .andReturn().getResponse().getContentAsString();
 
-        // Extrae el id devuelto para poder cancelarla despues (chequeo simple sin libreria extra)
-        Long reservaId = Long.valueOf(response.replaceAll(".*\"id\":(\\d+).*", "$1"));
+        // CAMBIO: toma el PRIMER "id" del JSON (el de la reserva), no el ultimo (el de la funcion)
+        Long reservaId = Long.valueOf(response.replaceAll("^\\{\"id\":(\\d+).*", "$1"));
 
         mockMvc.perform(delete("/internal/reservas/" + reservaId))
             .andExpect(status().isNoContent());

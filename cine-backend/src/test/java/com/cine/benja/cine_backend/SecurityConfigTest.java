@@ -31,7 +31,7 @@ import static org.mockito.Mockito.when;
 // No llamamos a Firebase de verdad: usamos nuestro propio AuthenticatedUser
 // envuelto en FirebaseAuthenticationToken vía el postprocessor authentication(...)
 // de spring-security-test. Esto reemplaza lo que antes hacia jwt() con Azure.
-@SpringBootTest(properties = {"app.auth.mode=firebase", "firebase.credentials.path=", "spring.rabbitmq.listener.simple.auto-startup=false", "spring.rabbitmq.dynamic=false"})
+@SpringBootTest(properties = {"app.auth.mode=firebase", "firebase.credentials.path=", "spring.rabbitmq.listener.simple.auto-startup=false", "spring.rabbitmq.dynamic=false", "spring.kafka.listener.auto-startup=false"})
 @AutoConfigureMockMvc
 class SecurityConfigTest {
 
