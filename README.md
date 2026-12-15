@@ -8,13 +8,22 @@ Aplicación web para consultar películas, revisar funciones y reservar asientos
 - **Java 17 y Spring Boot:** servicios backend y lógica de negocio.
 - **MySQL en Amazon RDS:** almacenamiento de funciones y reservas.
 - **Firebase Authentication:** inicio de sesión con Google.
-- **RabbitMQ:** procesamiento de eventos de tickets, notificaciones y auditoría, con colas de mensajes fallidos (DLQ).
-- **Docker Compose:** ejecución local de RabbitMQ.
-- **AWS EC2, Ubuntu y Nginx:** despliegue de la aplicación y publicación mediante HTTPS.
+- **RabbitMQ:** clúster de 2 nodos que procesa eventos de tickets, notificaciones y auditoría, con colas de mensajes fallidos (DLQ).
+- **Apache Kafka:** 3 nodos Zookeeper, 3 brokers y Kafka UI para el historial de reservas y la ocupación de funciones.
+- **Amazon API Gateway (HTTP API):** punto de entrada de la API; valida el JWT de Firebase antes de llegar al backend.
+- **Docker Compose:** RabbitMQ y Kafka (local y en EC2).
+- **AWS EC2, Ubuntu y Nginx:** despliegue de la aplicación y publicación del frontend mediante HTTPS (Let's Encrypt sobre un dominio DuckDNS).
 
 ## Arquitectura
 
-El frontend React se sirve mediante Nginx en EC2. Nginx también actúa como proxy HTTPS para la API. El backend se comunica con el servicio de lógica de negocio, que utiliza MySQL en RDS. RabbitMQ procesa los eventos de forma asíncrona.
+El frontend React se sirve como archivos estáticos mediante Nginx en EC2, con HTTPS. Toda llamada a la API pasa por **Amazon API Gateway**: la ruta pública `GET /api/public/{proxy+}` no pide token y `ANY /api/{proxy+}` tiene un autorizador JWT (`firebase-jwt`) que valida el emisor y la audiencia de Firebase y rechaza los tokens inválidos con 401. El backend vuelve a validar el JWT y decide los permisos (por ejemplo, 403 al cancelar una reserva ajena). El backend se comunica con el servicio de lógica de negocio, que utiliza MySQL en RDS. RabbitMQ y Kafka procesan los eventos de forma asíncrona.
+
+```
+Navegador -> Nginx (frontend) 
+          -> API Gateway (JWT) -> cine-backend -> cine-core -> RDS MySQL
+                                       |             |
+                                    RabbitMQ       Kafka
+```
 
 ## Evolución del proyecto
 
@@ -26,7 +35,9 @@ En la primera entrega no conseguimos dejar operativo el servidor AWS. Para esta 
 - Consulta del catálogo de funciones.
 - Autenticación y operaciones de reserva y cancelación.
 - Actualización de los asientos disponibles.
-- Arranque automático de los servicios tras reiniciar EC2.
+- Arranque de todos los servicios con `infra/aws/start.sh`.
+- API Gateway: ruta pública con 200, petición sin token con 401, token falso (`Bearer abc`) con 401 `invalid_token`, y `GET /api/reservas` con el JWT real de Firebase con 200.
+- Reserva creada desde el frontend (201) y cancelación de una reserva ajena rechazada con 403.
 - Validación del clúster RabbitMQ y sus seis colas.
 - Pruebas controladas de mensajes inválidos que fueron enviados a las tres DLQ.
 
@@ -37,9 +48,13 @@ Las pruebas de mensajes fallidos confirmaron el rechazo y enrutamiento hacia las
 - `cine-frontend/`: aplicación React.
 - `cine-backend/`: API, autenticación y publicación de eventos.
 - `cine-core/`: lógica de funciones y reservas.
-- `cine-rabbit-admin/`: servicio de administración de RabbitMQ protegido por clave.
-- `docker-compose.yml`: configuración de RabbitMQ para desarrollo local.
+- `cine-rabbit-admin/`: servicio de administración de RabbitMQ (colas, exchanges y bindings) protegido por clave.
+- `cine-kafka-admin/`: servicio de administración de Kafka (tópicos y configuraciones) protegido por clave.
+- `docker-compose.yml`: clúster RabbitMQ de 2 nodos.
+- `docker-compose.kafka.yml`: Zookeeper x3, brokers x3 y Kafka UI.
 - `infra/rabbitmq/`: configuración de RabbitMQ.
+- `infra/kafka/`: creación de tópicos.
+- `infra/aws/start.sh`: arranque de todos los servicios en la EC2.
 - `presentacion/`: presentación de la segunda evaluación y capturas de evidencia.
 
 ## Configuración y seguridad
@@ -89,3 +104,51 @@ No se probó la caída de un broker ni la deduplicación de eventos: el consumid
 
 Más detalle en `docs/KAFKA_ETAPA2.md` y `docs/KAFKA_ETAPA3.md`.
 
+## Mensajes fallidos (DLQ)
+
+Cada una de las 3 colas (`cine.notificaciones.queue`, `cine.tickets.queue`, `cine.auditoria.queue`) envía sus mensajes rechazados a su DLQ (`*.dlq`) tras un reintento. Un listener por DLQ registra en el log cada mensaje no entregado, con su cola de origen, el motivo y el contenido:
+
+- `cine-backend`: DLQ de notificaciones y de tickets (`DeadLetterConsumer`).
+- `cine-core`: DLQ de auditoría (`DeadLetterConsumer`).
+
+Con `APP_DLQ_LISTENER_ENABLED=false` los listeners no se crean y los mensajes quedan en la DLQ para verlos en el panel de RabbitMQ.
+
+## Administradores
+
+Ambos escuchan solo en el propio servidor (no se abren en el Security Group) y exigen la cabecera `X-Admin-Key`.
+
+**RabbitMQ (`cine-rabbit-admin`, puerto 8082):** `GET /admin/topology`, `POST|DELETE /admin/queues`, `POST|DELETE /admin/exchanges`, `POST|DELETE /admin/bindings`.
+
+**Kafka (`cine-kafka-admin`, puerto 8083):**
+
+| Método y ruta | Qué hace |
+|---|---|
+| `GET /admin/cluster` | Brokers y controlador |
+| `GET /admin/topics` | Lista los tópicos con particiones y réplicas |
+| `GET /admin/topics/{name}` | Detalle: líder, réplicas e ISR por partición y configuraciones (`?all=true` incluye las heredadas) |
+| `POST /admin/topics` | Crea un tópico (por defecto 3 particiones y 3 réplicas) |
+| `PUT /admin/topics/{name}/config` | Modifica configuraciones, por ejemplo `retention.ms` |
+| `PUT /admin/topics/{name}/partitions` | Aumenta las particiones |
+| `DELETE /admin/topics/{name}` | Elimina un tópico |
+
+Los tópicos internos (`__*`) y los dos del sistema no se pueden eliminar ni reparticionar desde la API.
+
+```
+KEY=local-kafka-admin-key-change-me
+curl -H "X-Admin-Key: $KEY" localhost:8083/admin/topics
+curl -X POST -H "X-Admin-Key: $KEY" -H "Content-Type: application/json" \
+  -d '{"name":"cine.demo","partitions":3,"replicationFactor":3,"configs":{"retention.ms":"86400000"}}' \
+  localhost:8083/admin/topics
+curl -X PUT -H "X-Admin-Key: $KEY" -H "Content-Type: application/json" \
+  -d '{"configs":{"retention.ms":"3600000"}}' localhost:8083/admin/topics/cine.demo/config
+curl -X DELETE -H "X-Admin-Key: $KEY" localhost:8083/admin/topics/cine.demo
+```
+
+## Despliegue en EC2
+
+```
+export DB_HOST=<endpoint-de-la-rds>
+git pull
+for d in cine-core cine-backend cine-rabbit-admin cine-kafka-admin; do (cd $d && mvn -q package); done
+./infra/aws/start.sh
+```
